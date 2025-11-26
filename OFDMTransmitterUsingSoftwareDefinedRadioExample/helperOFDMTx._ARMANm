@@ -1,0 +1,302 @@
+function [txWaveform,grid,diagnostics] = helperOFDMTx(txParamConfig,sysParam,txObj)
+%helperOFDMTx Generates OFDM transmitter waveform (SISO or MIMO)
+%   Generates OFDM transmitter waveform with synchronization, reference,
+%   header, pilots, and data signals. Supports:
+%     - Nss spatial streams (data streams)
+%     - NTx transmit antennas with spatial mapping.
+%
+%   [txWaveform,grid,diagnostics] = helperOFDMTx(txParamConfig,sysParam,txObj)
+%
+%   txParamConfig - structure (or array of structures) with:
+%       modOrder      - 2, 4, 16, 64, 256, or 1024 
+%       codeRateIndex - 0,1,2,3 for rates '1/2','2/3','3/4','5/6'
+%       txDataBits    - (optional) binary row/col vector of length trBlkSize.
+%
+%   sysParam must additionally define:
+%       Nss           - number of spatial streams (default = 1 if missing)
+%       NTx           - number of transmit antennas (default = Nss if missing)
+%       spatialMap    - optional [NTx x Nss] matrix W (default = eye(NTx,Nss))
+%
+%   txWaveform  - Transmitter waveform, size:
+%                 [ (fftLen+cpLen)*numSymPerFrame  x  NTx ]
+%
+%   grid        - Grid for the *first* stream, size numSubCar-by-numSymPerFrame
+%   diagnostics - struct with headerBits, dataBits, ofdmModOut, etc.
+
+% Copyright 2023 The MathWorks, Inc.
+
+% -------------------------------------------------------------------------
+% Basic indices and OFDM parameters
+% -------------------------------------------------------------------------
+ssIdx        = sysParam.ssIdx;         % sync symbol index
+rsIdx        = sysParam.rsIdx;         % reference symbol index
+headerIdx    = sysParam.headerIdx;     % header symbol index
+numCommonChannels = length(ssIdx) + length(rsIdx) + length(headerIdx);
+
+fftLen       = sysParam.FFTLen;        % FFT length
+cpLen        = sysParam.CPLen;         % CP length
+numSubCar    = sysParam.usedSubCarr;   % # of used subcarriers
+numSymPerFrame = sysParam.numSymPerFrame;
+
+% spatial streams & TX antennas
+if isfield(sysParam,'Nss')
+    Nss = sysParam.Nss;
+else
+    Nss = 1;
+end
+
+if isfield(sysParam,'NTx')
+    NTx = sysParam.NTx;
+else
+    NTx = Nss;  % default: one antenna per stream in SISO-style case
+end
+
+% Spatial mapping matrix W: [NTx x Nss]
+if isfield(sysParam,'spatialMap')
+    W = sysParam.spatialMap;  % user-provided
+else
+    W = eye(NTx, Nss);        % default: direct mapping
+end
+
+% Initialize transmitter grid 
+grid = zeros(numSubCar,numSymPerFrame);
+
+% Derive modulation and coding parameters from inputs
+[modType,bitsPerModSym,puncVec,~] = ...
+    getParameters(txParamConfig.modOrder,txParamConfig.codeRateIndex);
+
+% Synchronization signal generation
+syncSignal    = helperOFDMSyncSignal();
+syncSignalInd = (numSubCar/2) - 31 + (1:62);
+grid(syncSignalInd,ssIdx) = syncSignal;
+
+% Reference signal generation
+refSignal    = helperOFDMRefSignal(numSubCar);
+refSignalInd = 1:length(refSignal);
+grid(refSignalInd,rsIdx(1)) = refSignal;
+
+% Header generation
+% Map FFT length
+nbitsFFTLenIndex = 3;
+switch fftLen
+    case 64
+        FFTLenIndexBits = dec2bin(0,nbitsFFTLenIndex) == '1';
+    case 128
+        FFTLenIndexBits = dec2bin(1,nbitsFFTLenIndex) == '1';
+    case 256
+        FFTLenIndexBits = dec2bin(2,nbitsFFTLenIndex) == '1';
+    case 512
+        FFTLenIndexBits = dec2bin(3,nbitsFFTLenIndex) == '1';
+    case 1024
+        FFTLenIndexBits = dec2bin(4,nbitsFFTLenIndex) == '1';
+    case 2048
+        FFTLenIndexBits = dec2bin(5,nbitsFFTLenIndex) == '1';
+    case 4096
+        FFTLenIndexBits = dec2bin(6,nbitsFFTLenIndex) == '1';
+end
+
+nbitsModTypeIndex = 3;
+switch modType
+    case 'BPSK'
+        modTypeIndexBits = dec2bin(0,nbitsModTypeIndex) == '1';
+    case 'QPSK'
+        modTypeIndexBits = dec2bin(1,nbitsModTypeIndex) == '1';
+    case '16QAM'
+        modTypeIndexBits = dec2bin(2,nbitsModTypeIndex) == '1';
+    case '64QAM'
+        modTypeIndexBits = dec2bin(3,nbitsModTypeIndex) == '1';
+    case '256QAM'
+        modTypeIndexBits = dec2bin(4,nbitsModTypeIndex) == '1';
+    case '1024QAM'
+        modTypeIndexBits = dec2bin(5,nbitsModTypeIndex) == '1';
+end
+
+nbitsCodeRateIndex = 2;
+switch txParamConfig.codeRateIndex
+    case 0
+        codeRateIndexBits = dec2bin(0,nbitsCodeRateIndex) == '1';
+    case 1
+        codeRateIndexBits = dec2bin(1,nbitsCodeRateIndex) == '1';
+    case 2
+        codeRateIndexBits = dec2bin(2,nbitsCodeRateIndex) == '1';
+    case 3
+        codeRateIndexBits = dec2bin(3,nbitsCodeRateIndex) == '1';
+end
+
+% Reserve bits
+reserveBits = zeros(1,14-nbitsFFTLenIndex-nbitsCodeRateIndex-nbitsModTypeIndex);
+
+% Form header bits
+headerBits = [FFTLenIndexBits, modTypeIndexBits, codeRateIndexBits, reserveBits];
+diagnostics.headerBits = headerBits.';
+
+% Append CRC bits
+headerCRCOut = reshape(crcGenerate(headerBits.', txObj.crcHeaderGen), 1, []);
+
+% Convolutional coding (header)
+headerConvK    = sysParam.headerConvK; 
+headerConvCode = sysParam.headerConvCode; 
+headerConvOut  = convenc([headerCRCOut, zeros(1,headerConvK-1)], ...
+    poly2trellis(headerConvK, headerConvCode)); % Terminated
+
+% Interleaving (header)
+headerIntrlvLen = sysParam.headerIntrlvNColumns;
+headerIntrlvOut = reshape(reshape(headerConvOut, headerIntrlvLen, []).', [], 1);
+
+% BPSK modulation for header
+headerSym    = pskmod(headerIntrlvOut, 2, InputType="bit");
+headerSymInd = (numSubCar/2)-36+(1:72);
+grid(headerSymInd,headerIdx) = headerSym;
+
+% Pilot generation
+numDataOFDMSymbols = numSymPerFrame - numCommonChannels;
+pilot    = helperOFDMPilotSignal(sysParam.pilotsPerSym);    % [#pilots x 1]
+pilot    = repmat(pilot,1,numDataOFDMSymbols);              % [#pilots x #dataSymbols]
+pilotGap = sysParam.pilotSpacing;
+pilotInd = (1:pilotGap:numSubCar).';                         % pilot subcarrier indices
+
+% Number of data subcarriers
+numDataSubCar = numSubCar - numel(pilotInd);
+
+% Data generation: Nss spatial streams
+dataConvK    = sysParam.dataConvK;
+dataConvCode = sysParam.dataConvCode;
+trBlkSize    = sysParam.trBlkSize;
+
+% Allocate QAM symbols for all streams:
+%   modDataStreams(k, l, ss) = QAM symbol on
+%   data subcarrier k, data OFDM symbol l, stream ss
+modDataStreams = zeros(numDataSubCar, numDataOFDMSymbols, Nss);
+
+for ss = 1:Nss
+
+    % Allow txParamConfig to be scalar or array of structs
+    if numel(txParamConfig) == 1
+        txCfg = txParamConfig;
+    else
+        txCfg = txParamConfig(ss);
+    end
+
+    % Ensure txCfg.txDataBits exists and is long enough
+    if (~isfield(txCfg, 'txDataBits')) || isempty(txCfg.txDataBits)
+        txCfg.txDataBits = randi([0 1], trBlkSize, 1);
+    else
+        if length(txCfg.txDataBits) < trBlkSize
+            if isrow(txCfg.txDataBits)
+                txCfg.txDataBits = ...
+                    [txCfg.txDataBits zeros(1, trBlkSize - length(txCfg.txDataBits))];
+            else
+                txCfg.txDataBits = ...
+                    [txCfg.txDataBits ; zeros(trBlkSize - length(txCfg.txDataBits), 1)];
+            end
+        end
+    end
+
+    % Store diagnostics only for stream 1
+    if ss == 1
+        diagnostics.dataBits = txCfg.txDataBits(1:trBlkSize);
+    end
+
+    % Column vector for processing
+    dataBits = txCfg.txDataBits;
+    if isrow(dataBits)
+        dataBits = dataBits.';
+    end
+
+    % Append CRC bits
+    crcData = crcGenerate(dataBits, txObj.crcDataGen);
+
+    % Scrambling
+    scrOut = xor(crcData, txObj.pnSeq(sysParam.initState));
+
+    % Convolutional coding (terminated mode, punctured)
+    dataEnc = convenc([scrOut; zeros(dataConvK-1,1)], ...
+        poly2trellis(dataConvK, dataConvCode), puncVec);
+
+    % Append pad to factorize payload length
+    dataEnc = [dataEnc; zeros(sysParam.trBlkPadSize,1)];
+
+    % Form columns of coded bits (per OFDM data symbol)
+    dataEnc = reshape(dataEnc, [], numDataOFDMSymbols);
+
+    % Allocate per-stream modulation
+    modData_ss = zeros(numDataSubCar, numDataOFDMSymbols);
+
+    for i = 1:numDataOFDMSymbols
+        % Interleave
+        intrlvOut = OFDMInterleave(dataEnc(:,i), sysParam.dataIntrlvNColumns);
+
+        % Modulate
+        sym = qammod(intrlvOut, txCfg.modOrder, ...
+            UnitAveragePower=true, InputType="bit");
+
+        % sym length must be numDataSubCar
+        modData_ss(:,i) = sym;
+    end
+
+    % Store for this stream
+    modDataStreams(:,:,ss) = modData_ss;
+end
+
+% For grid visualization, we keep stream 1
+modDataInd = 1:numSubCar;
+modDataInd(pilotInd) = [];
+
+grid(pilotInd,(headerIdx+1:numSymPerFrame))    = pilot;
+grid(modDataInd,(headerIdx+1:numSymPerFrame)) = modDataStreams(:,:,1);
+
+diagnostics.modDataStreams = modDataStreams;
+
+% OFDM modulation with spatial mapping
+dcIdx = (fftLen/2)+1;
+
+% Sync symbol 
+nullLen     = (fftLen - 62)/2;
+syncNullInd = [1:nullLen dcIdx fftLen-nullLen+2:fftLen].';
+ofdmSyncOut = ofdmmod(syncSignal, fftLen, cpLen, syncNullInd);
+
+% Reference symbol
+nullInd     = [1:((fftLen-numSubCar)/2) dcIdx ...
+               ((fftLen+numSubCar)/2)+1+1:fftLen].';
+ofdmRefOut  = ofdmmod(refSignal, fftLen, cpLen, nullInd);
+
+% Header symbol 
+nullLen       = (fftLen - 72)/2;
+headerNullInd = [1:nullLen dcIdx fftLen-nullLen+2:fftLen].';
+ofdmHeaderOut = ofdmmod(headerSym, fftLen, cpLen, headerNullInd);
+
+%  Spatial mapping
+modDataTX = zeros(numDataSubCar, numDataOFDMSymbols, NTx);
+
+for k = 1:numDataSubCar
+    for l = 1:numDataOFDMSymbols
+        s_kl = squeeze(modDataStreams(k,l,1:Nss));  % [Nss x 1]
+        x_kl = W * s_kl;                            % [NTx x 1]
+        modDataTX(k,l,:) = x_kl;
+    end
+end
+
+% OFDM per TX antenna 
+txWaveform = [];
+
+for tx = 1:NTx
+    modData_tx = modDataTX(:,:,tx);  % [numDataSubCar x numDataOFDMSymbols]
+
+    ofdmDataOut_tx = ofdmmod(modData_tx, fftLen, cpLen, ...
+                             nullInd, sysParam.pilotIdx, pilot);
+
+    ofdmModOut_tx  = [ofdmSyncOut; ofdmRefOut; ofdmHeaderOut; ofdmDataOut_tx];
+
+    % Filter per-antenna OFDM output
+    txWaveform_tx = txObj.txFilter(ofdmModOut_tx);
+
+    if isempty(txWaveform)
+        txWaveform = zeros(length(txWaveform_tx), NTx);
+    end
+    txWaveform(:,tx) = txWaveform_tx;
+end
+
+% Diagnostics: now NTx x Nsamp
+diagnostics.ofdmModOut = txWaveform.';
+
+end
